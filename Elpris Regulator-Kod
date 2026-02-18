@@ -1,0 +1,301 @@
+import appdaemon.plugins.hass.hassapi as hass
+import requests
+import csv
+import os
+from datetime import datetime, timedelta, date, timezone
+from zoneinfo import ZoneInfo
+from statistics import median
+
+class HeatingController(hass.Hass):
+
+    def initialize(self):
+        self.TZ_SWE = ZoneInfo("Europe/Stockholm")
+        self.AREA = "SE3"
+        
+        # Your entity IDs - UPDATED
+        self.ENTITY_TEMP_STYRT = "sensor.shellyhtg3_e4b3232fdc40_temperature"
+        self.ENTITY_ENERGY_STYRT = "sensor.shellyplugsg3_e4b063e4bf20_energy"
+        self.ENTITY_ENERGY_REF = "sensor.shellyplugsg3_e4b063e50980_energy"
+        self.SWITCH_STYRT = "switch.shellyplugsg3_e4b063e4bf20"
+        
+        # Control parameters
+        self.TEMP_OPT = 21.0        
+        self.TEMP_THRE = 18.0       
+        self.PREHEAT_MARGIN = 2.0   
+        self.LOOKAHEAD_TIMMAR = 6
+        self.FAST_PRISTRÖSKEL_ÖRE = None
+        self.BILLIG_PERCENT = 30
+        
+        # CSV log file path
+        self.LOGGFIL = "/conf/apps/data/energilog.csv"
+        
+        # State tracking
+        self.senast_kWh_styrt = None
+        self.senast_kWh_ref = None
+        
+        # Initialize CSV file
+        self.init_logg()
+        
+        # Run every 15 minutes
+        self.run_every(self.kör_kvart_cykel, "now", 15 * 60)
+        self.log("Heating controller initialized!")
+
+    # =========================
+    # CSV LOGGING
+    # =========================
+
+    def init_logg(self):
+        """Creates CSV file with header if it doesn't exist."""
+        if not os.path.exists(self.LOGGFIL):
+            with open(self.LOGGFIL, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f, delimiter=";")
+                writer.writerow([
+                    "period_start",      # e.g., 18:00
+                    "period_end",        # e.g., 18:15
+                    "timestamp",         # full datetime
+                    "rum",               # 'styrt' or 'referens'
+                    "temp_c",            # temperature (only for styrt)
+                    "kWh_kvart",         # energy this quarter
+                    "pris_ore_per_kWh",  # price
+                    "kostnad_kr",        # cost in kr
+                    "läge",              # on/off (only for styrt)
+                    "prisklass",         # billigt/normal/dyrt
+                    "motivering",        # reason for decision
+                ])
+            self.log(f"Created new log file: {self.LOGGFIL}")
+
+    def logga_rad(self, timestamp, period_start, period_end, rum, temp_c, 
+                  kWh_kvart, pris_ore, kostnad_kr, läge, prisklass, motivering):
+        """Writes one row to CSV file."""
+        with open(self.LOGGFIL, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f, delimiter=";")
+            writer.writerow([
+                period_start,
+                period_end,
+                timestamp.isoformat(timespec="seconds"),
+                rum,
+                f"{temp_c:.2f}" if temp_c is not None else "",
+                f"{kWh_kvart:.5f}",
+                f"{pris_ore:.1f}",
+                f"{kostnad_kr:.4f}",
+                läge if läge is not None else "",
+                prisklass if prisklass is not None else "",
+                motivering,
+            ])
+
+    # =========================
+    # ELECTRICITY PRICE FUNCTIONS
+    # =========================
+
+    def hämta_dag(self, area: str, d: date):
+        url = f"https://www.elprisetjustnu.se/api/v1/prices/{d.year}/{d.month:02d}-{d.day:02d}_{area}.json"
+        resp = requests.get(url, timeout=10)
+        resp.raise_for_status()
+        return resp.json()
+
+    def hämta_kommande_priser(self, area: str = "SE3", timmar_horisont: int = 24):
+        nu_utc = datetime.now(timezone.utc)
+        idag = nu_utc.date()
+        imorgon = idag + timedelta(days=1)
+
+        data = []
+        for d in (idag, imorgon):
+            try:
+                data.extend(self.hämta_dag(area, d))
+            except Exception as e:
+                self.log(f"Warning: failed to fetch {d}: {e}")
+
+        if not data:
+            return []
+
+        nu_swe = datetime.now(self.TZ_SWE)
+        norm = []
+        for rad in data:
+            try:
+                start_utc = datetime.fromisoformat(rad["time_start"])
+                end_utc = datetime.fromisoformat(rad["time_end"])
+                start_swe = start_utc.astimezone(self.TZ_SWE)
+                end_swe = end_utc.astimezone(self.TZ_SWE)
+                sek_per_kwh = float(rad["SEK_per_kWh"])
+                ore_per_kwh = sek_per_kwh * 100.0
+            except Exception:
+                continue
+            if end_swe <= nu_swe:
+                continue
+            norm.append({
+                **rad,
+                "start_swe": start_swe,
+                "end_swe": end_swe,
+                "ore_per_kwh": ore_per_kwh,
+            })
+
+        norm.sort(key=lambda r: r["start_swe"])
+        if not norm:
+            return []
+
+        slut_tid = datetime.now(self.TZ_SWE) + timedelta(hours=timmar_horisont)
+        return [r for r in norm if r["start_swe"] < slut_tid]
+
+    def hitta_aktuellt_intervall(self, poster):
+        nu = datetime.now(self.TZ_SWE)
+        for i, p in enumerate(poster):
+            if p["start_swe"] <= nu < p["end_swe"]:
+                return i, p
+        return None, None
+
+    def beräkna_priströsklar(self, poster, fast_tröskel_öre=None, billig_percent=30):
+        priser = [p["ore_per_kwh"] for p in poster]
+        if not priser:
+            return {"billigt_gräns": None, "dyrt_gräns": None}
+        if fast_tröskel_öre is not None:
+            return {"billigt_gräns": float(fast_tröskel_öre), "dyrt_gräns": median(priser) * 1.15}
+        sorterade = sorted(priser)
+        n = len(sorterade)
+        k = max(1, int(round(n * billig_percent / 100.0)))
+        return {"billigt_gräns": sorterade[k - 1], "dyrt_gräns": sorterade[-k]}
+
+    def klass(self, pris, billigt_gräns, dyrt_gräns):
+        if billigt_gräns is None or dyrt_gräns is None:
+            return "okänt"
+        if pris <= billigt_gräns:
+            return "billigt"
+        if pris >= dyrt_gräns:
+            return "dyrt"
+        return "normal"
+
+    # =========================
+    # CONTROL LOGIC
+    # =========================
+
+    def styrning_med_lookahead_onoff(self, poster, temp_now: float):
+        if not poster:
+            return "off", "Inga prisdata.", None, None, None
+
+        idx, aktuell = self.hitta_aktuellt_intervall(poster)
+        if aktuell is None:
+            idx, aktuell = 0, poster[0]
+
+        thr = self.beräkna_priströsklar(poster, self.FAST_PRISTRÖSKEL_ÖRE, self.BILLIG_PERCENT)
+        pris_nu = aktuell["ore_per_kwh"]
+        kls_nu = self.klass(pris_nu, thr["billigt_gräns"], thr["dyrt_gräns"])
+
+        lookahead_slut = aktuell["start_swe"] + timedelta(hours=self.LOOKAHEAD_TIMMAR)
+        nästa_dyr = None
+        for p in poster[idx:]:
+            if p["start_swe"] > lookahead_slut:
+                break
+            if self.klass(p["ore_per_kwh"], thr["billigt_gräns"], thr["dyrt_gräns"]) == "dyrt":
+                nästa_dyr = p["start_swe"]
+                break
+
+        preheat_tak = self.TEMP_OPT + self.PREHEAT_MARGIN
+
+        if temp_now < self.TEMP_THRE:
+            return "on", f"Under komfortgräns ({temp_now:.1f}°C)", pris_nu, kls_nu, nästa_dyr
+        if temp_now >= preheat_tak:
+            return "off", f"Över preheat-tak ({temp_now:.1f}°C)", pris_nu, kls_nu, nästa_dyr
+        if kls_nu == "billigt" and temp_now < preheat_tak:
+            return "on", "Billigt — förvärmer.", pris_nu, kls_nu, nästa_dyr
+        if kls_nu == "normal" and nästa_dyr and temp_now < preheat_tak:
+            return "on", "Normalpris, dyr period nära.", pris_nu, kls_nu, nästa_dyr
+        if kls_nu == "dyrt":
+            return "off", "Dyrt — håller avstängt.", pris_nu, kls_nu, nästa_dyr
+        return "off", "Fallback — avstängt.", pris_nu, kls_nu, nästa_dyr
+
+    # =========================
+    # MAIN 15-MINUTE CYCLE
+    # =========================
+
+    def kör_kvart_cykel(self, kwargs):
+        nu = datetime.now(self.TZ_SWE)
+        
+        # Calculate period start/end (e.g., 18:00-18:15)
+        minute = nu.minute
+        period_start_minute = (minute // 15) * 15
+        period_start = nu.replace(minute=period_start_minute, second=0, microsecond=0)
+        period_end = period_start + timedelta(minutes=15)
+        
+        period_start_str = period_start.strftime("%H:%M")
+        period_end_str = period_end.strftime("%H:%M")
+        
+        try:
+            poster = self.hämta_kommande_priser(self.AREA, 24)
+            if not poster:
+                self.log("No price data")
+                return
+
+            idx, aktuell = self.hitta_aktuellt_intervall(poster)
+            pris_nu_öre = (aktuell or poster[0])["ore_per_kwh"]
+
+            temp_styrt = float(self.get_state(self.ENTITY_TEMP_STYRT))
+            kWh_styrt_total = float(self.get_state(self.ENTITY_ENERGY_STYRT))
+            kWh_ref_total = float(self.get_state(self.ENTITY_ENERGY_REF))
+
+            kWh_styrt_kvart = max(0.0, kWh_styrt_total - self.senast_kWh_styrt) if self.senast_kWh_styrt else 0.0
+            kWh_ref_kvart = max(0.0, kWh_ref_total - self.senast_kWh_ref) if self.senast_kWh_ref else 0.0
+
+            läge, motiv, _, kls_nu, nästa_dyr = self.styrning_med_lookahead_onoff(poster, temp_styrt)
+
+            # Control the heater
+            if läge == "on":
+                self.turn_on(self.SWITCH_STYRT)
+            else:
+                self.turn_off(self.SWITCH_STYRT)
+
+            # Calculate costs
+            pris_kr = pris_nu_öre / 100.0
+            kostnad_styrt = kWh_styrt_kvart * pris_kr
+            kostnad_ref = kWh_ref_kvart * pris_kr
+
+            # =========================
+            # LOG TO CSV - CONTROLLED ROOM
+            # =========================
+            self.logga_rad(
+                timestamp=nu,
+                period_start=period_start_str,
+                period_end=period_end_str,
+                rum="styrt",
+                temp_c=temp_styrt,
+                kWh_kvart=kWh_styrt_kvart,
+                pris_ore=pris_nu_öre,
+                kostnad_kr=kostnad_styrt,
+                läge=läge,
+                prisklass=kls_nu,
+                motivering=motiv,
+            )
+
+            # =========================
+            # LOG TO CSV - REFERENCE ROOM
+            # =========================
+            self.logga_rad(
+                timestamp=nu,
+                period_start=period_start_str,
+                period_end=period_end_str,
+                rum="referens",
+                temp_c=None,
+                kWh_kvart=kWh_ref_kvart,
+                pris_ore=pris_nu_öre,
+                kostnad_kr=kostnad_ref,
+                läge=None,
+                prisklass=kls_nu,
+                motivering="",
+            )
+
+            # Update HA sensors (for dashboard)
+            self.set_state("sensor.heating_price_ore", state=round(pris_nu_öre, 1))
+            self.set_state("sensor.heating_price_class", state=kls_nu)
+            self.set_state("sensor.heating_mode", state=läge)
+            self.set_state("sensor.heating_reason", state=motiv)
+            self.set_state("sensor.heating_temp", state=round(temp_styrt, 1))
+
+            # Log to AppDaemon console
+            self.log(f"[{period_start_str}-{period_end_str}] {pris_nu_öre:.0f} öre ({kls_nu}) | {temp_styrt:.1f}°C | {läge}")
+            self.log(f"  Styrt: {kWh_styrt_kvart:.4f} kWh = {kostnad_styrt:.4f} kr")
+            self.log(f"  Ref:   {kWh_ref_kvart:.4f} kWh = {kostnad_ref:.4f} kr")
+
+            # Update state tracking
+            self.senast_kWh_styrt = kWh_styrt_total
+            self.senast_kWh_ref = kWh_ref_total
+
+        except Exception as e:
+            self.log(f"Error: {repr(e)}", level="ERROR")
